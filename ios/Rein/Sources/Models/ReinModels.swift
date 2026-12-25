@@ -299,11 +299,59 @@ struct ParsedPairingURI {
 
 // MARK: - Timeline Projection
 
+struct ToolCallEntry: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var command: String?
+    var filePath: String?
+    var output: String?
+    var status: String
+
+    /// Compact single-line display title without duplicating command or long home paths
+    var compactTitle: String {
+        if let fp = filePath, !fp.isEmpty {
+            let cleanName = URL(fileURLWithPath: fp).lastPathComponent
+            if name.lowercased().hasPrefix("file ") || name.lowercased().contains("read") {
+                return "读取 \(cleanName)"
+            }
+            if name.lowercased().contains("edit") || name.lowercased().contains("write") {
+                return "编辑 \(cleanName)"
+            }
+            return cleanName
+        }
+        let firstLine = (command ?? name)
+            .components(separatedBy: .newlines)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? name
+        if firstLine.lowercased().contains("ask_question") {
+            return "发起选项确认"
+        }
+        if firstLine.lowercased().hasPrefix("file ") {
+            let pathPart = String(firstLine.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            return "读取 \(URL(fileURLWithPath: pathPart).lastPathComponent)"
+        }
+        return firstLine
+    }
+
+    var iconName: String {
+        if name.lowercased().contains("ask_question") {
+            return "checklist"
+        }
+        if filePath != nil || name.lowercased().hasPrefix("file ") {
+            return "doc.text"
+        }
+        if command != nil || name.contains("&&") || name.hasPrefix("ls ") || name.hasPrefix("git ") {
+            return "terminal"
+        }
+        return "wrench.and.screwdriver"
+    }
+}
+
 enum TimelineItem: Identifiable, Hashable {
     case userMessage(id: String, text: String, timestamp: String)
     case assistantMessage(id: String, text: String, timestamp: String)
     case thought(id: String, text: String)
-    case toolCall(id: String, name: String, command: String?, filePath: String?, output: String?, status: String)
+    case toolGroup(id: String, tools: [ToolCallEntry])
     case approvalRecord(id: String, title: String, status: ApprovalStatus, command: String?)
     case errorBanner(id: String, message: String)
 
@@ -312,7 +360,7 @@ enum TimelineItem: Identifiable, Hashable {
         case .userMessage(let id, _, _),
              .assistantMessage(let id, _, _),
              .thought(let id, _),
-             .toolCall(let id, _, _, _, _, _),
+             .toolGroup(let id, _),
              .approvalRecord(let id, _, _, _),
              .errorBanner(let id, _):
             return id
@@ -350,47 +398,67 @@ enum TimelineItem: Identifiable, Hashable {
 
             case .toolStarted:
                 let callId = event.payload.toolCallId ?? event.id
-                items.append(
-                    .toolCall(
+                let entry = ToolCallEntry(
+                    id: callId,
+                    name: event.payload.toolName ?? "Tool",
+                    command: event.payload.command,
+                    filePath: event.payload.filePath,
+                    output: event.payload.output,
+                    status: "running"
+                )
+                if case .toolGroup(let groupId, var tools) = items.last {
+                    if let existingIdx = tools.firstIndex(where: { $0.id == callId }) {
+                        tools[existingIdx] = entry
+                    } else {
+                        tools.append(entry)
+                    }
+                    items[items.count - 1] = .toolGroup(id: groupId, tools: tools)
+                } else {
+                    items.append(.toolGroup(id: callId, tools: [entry]))
+                }
+
+            case .toolUpdate, .toolCompleted:
+                let callId = event.payload.toolCallId ?? event.id
+                let newStatus = event.type == .toolCompleted ? (event.payload.toolStatus ?? "completed") : (event.payload.toolStatus ?? "running")
+                var updatedExisting = false
+                for idx in items.indices.reversed() {
+                    if case .toolGroup(let groupId, var tools) = items[idx],
+                       let tIdx = tools.firstIndex(where: { $0.id == callId }) {
+                        let prev = tools[tIdx]
+                        let mergedOut: String?
+                        if let out = event.payload.output, !out.isEmpty {
+                            mergedOut = (prev.output ?? "").isEmpty ? out : "\(prev.output!)\n\(out)"
+                        } else {
+                            mergedOut = prev.output
+                        }
+                        tools[tIdx] = ToolCallEntry(
+                            id: callId,
+                            name: event.payload.toolName ?? prev.name,
+                            command: event.payload.command ?? prev.command,
+                            filePath: event.payload.filePath ?? prev.filePath,
+                            output: mergedOut,
+                            status: newStatus
+                        )
+                        items[idx] = .toolGroup(id: groupId, tools: tools)
+                        updatedExisting = true
+                        break
+                    }
+                }
+                if !updatedExisting {
+                    let entry = ToolCallEntry(
                         id: callId,
                         name: event.payload.toolName ?? "Tool",
                         command: event.payload.command,
                         filePath: event.payload.filePath,
                         output: event.payload.output,
-                        status: "running"
-                    )
-                )
-
-            case .toolUpdate, .toolCompleted:
-                let callId = event.payload.toolCallId ?? event.id
-                let newStatus = event.type == .toolCompleted ? (event.payload.toolStatus ?? "completed") : (event.payload.toolStatus ?? "running")
-                if let idx = items.lastIndex(where: { $0.id == callId }),
-                   case .toolCall(_, let name, let cmd, let fp, let prevOut, _) = items[idx] {
-                    let mergedOut: String?
-                    if let out = event.payload.output, !out.isEmpty {
-                        mergedOut = (prevOut ?? "").isEmpty ? out : "\(prevOut!)\n\(out)"
-                    } else {
-                        mergedOut = prevOut
-                    }
-                    items[idx] = .toolCall(
-                        id: callId,
-                        name: event.payload.toolName ?? name,
-                        command: cmd,
-                        filePath: fp,
-                        output: mergedOut,
                         status: newStatus
                     )
-                } else {
-                    items.append(
-                        .toolCall(
-                            id: callId,
-                            name: event.payload.toolName ?? "Tool",
-                            command: event.payload.command,
-                            filePath: event.payload.filePath,
-                            output: event.payload.output,
-                            status: newStatus
-                        )
-                    )
+                    if case .toolGroup(let groupId, var tools) = items.last {
+                        tools.append(entry)
+                        items[items.count - 1] = .toolGroup(id: groupId, tools: tools)
+                    } else {
+                        items.append(.toolGroup(id: callId, tools: [entry]))
+                    }
                 }
 
             case .approvalRequested:

@@ -51,7 +51,11 @@ struct SessionDetailView: View {
                             TimelineRowView(
                                 item: item,
                                 agentName: session?.agentName ?? "Agent",
-                                isStreamingLatest: isBusy && item.id == timelineItems.last?.id
+                                isStreamingLatest: isBusy && item.id == timelineItems.last?.id,
+                                isLatestInteractive: !isBusy && item.id == timelineItems.last?.id,
+                                onSubmitQuestionAnswer: { answer in
+                                    Task { await sendQuickAnswer(answer) }
+                                }
                             )
                             .id(item.id)
                         }
@@ -178,6 +182,13 @@ struct SessionDetailView: View {
         isSending = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         try? await store.sendTurn(sessionId: sessionId, prompt: prompt)
+        isSending = false
+    }
+
+    private func sendQuickAnswer(_ answer: String) async {
+        isComposerFocused = false
+        isSending = true
+        try? await store.sendTurn(sessionId: sessionId, prompt: answer)
         isSending = false
     }
 }
@@ -325,6 +336,8 @@ private struct TimelineRowView: View {
     let item: TimelineItem
     let agentName: String
     let isStreamingLatest: Bool
+    var isLatestInteractive: Bool = false
+    var onSubmitQuestionAnswer: ((String) -> Void)? = nil
 
     @State private var isExpanded = false
     @State private var copiedMessage = false
@@ -368,7 +381,17 @@ private struct TimelineRowView: View {
                     Spacer()
                 }
 
-                MarkdownMessageView(text: text)
+                if let parsedQuestions = ParsedQuestionMessage.parse(text) {
+                    InteractiveQuestionCardView(
+                        parsed: parsedQuestions,
+                        isInteractive: isLatestInteractive,
+                        onSubmit: { answer in
+                            onSubmitQuestionAnswer?(answer)
+                        }
+                    )
+                } else {
+                    MarkdownMessageView(text: text)
+                }
 
                 HStack(spacing: 14) {
                     Button {
@@ -468,74 +491,8 @@ private struct TimelineRowView: View {
                 }
             }
 
-        case .toolCall(_, let name, let command, let filePath, let output, let status):
-            VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        isExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        if status == "running" {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: status == "failed" ? "xmark.circle.fill" : "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(status == "failed" ? .red : .green)
-                        }
-
-                        Text(name)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-
-                        if let subtitle = command ?? filePath {
-                            Text(subtitle)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Spacer()
-
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                }
-                .buttonStyle(.plain)
-
-                if isExpanded {
-                    Divider().padding(.horizontal, 12)
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let command {
-                            Text("$ \(command)")
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if let filePath {
-                            Label(filePath, systemImage: "doc.text")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        if let output, !output.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                Text(output)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(10)
-                            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                    }
-                    .padding(12)
-                }
-            }
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        case .toolGroup(_, let tools):
+            CompactToolGroupView(tools: tools)
 
         case .approvalRecord(_, let title, let status, let command):
             let tint: Color = status == .approved ? .green : (status == .rejected ? .red : .orange)
@@ -584,6 +541,184 @@ private struct TimelineRowView: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+}
+
+// MARK: - Compact Tool Calls Pill & Expandable Drawer
+
+private struct CompactToolGroupView: View {
+    let tools: [ToolCallEntry]
+    @State private var isExpanded = false
+    @State private var expandedToolIds: Set<String> = []
+
+    private var runningTool: ToolCallEntry? {
+        tools.last(where: { $0.status == "running" })
+    }
+
+    private var hasFailure: Bool {
+        tools.contains(where: { $0.status == "failed" })
+    }
+
+    private var summaryLabel: String {
+        if let active = runningTool {
+            return tools.count > 1
+                ? "正在调用 (\(tools.count)) · \(active.compactTitle)"
+                : active.compactTitle
+        }
+        if tools.count == 1, let only = tools.first {
+            return only.compactTitle
+        }
+        return "已调用 \(tools.count) 个工具"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    if runningTool != nil {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 20, height: 20)
+                    } else {
+                        Image(systemName: hasFailure ? "xmark.circle.fill" : (tools.count == 1 ? (tools.first?.iconName ?? "checkmark.circle.fill") : "checkmark.circle.fill"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(hasFailure ? .red : .green)
+                            .frame(width: 20, height: 20)
+                    }
+
+                    Text(summaryLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, 12)
+                .padding(.vertical, 6)
+                .background(Color(.secondarySystemBackground), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(tools) { tool in
+                        CompactToolItemRow(
+                            tool: tool,
+                            isDetailOpen: expandedToolIds.contains(tool.id),
+                            onToggle: {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    if expandedToolIds.contains(tool.id) {
+                                        expandedToolIds.remove(tool.id)
+                                    } else {
+                                        expandedToolIds.insert(tool.id)
+                                    }
+                                }
+                            }
+                        )
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.top, 8)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+}
+
+private struct CompactToolItemRow: View {
+    let tool: ToolCallEntry
+    let isDetailOpen: Bool
+    let onToggle: () -> Void
+
+    private var hasDetails: Bool {
+        (tool.command != nil && !tool.command!.isEmpty)
+            || (tool.filePath != nil && !tool.filePath!.isEmpty)
+            || (tool.output != nil && !tool.output!.isEmpty)
+            || tool.name.count > 40
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if hasDetails { onToggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    if tool.status == "running" {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: tool.status == "failed" ? "xmark.circle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(tool.status == "failed" ? .red : .green)
+                    }
+
+                    Image(systemName: tool.iconName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+
+                    Text(tool.compactTitle)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if hasDetails {
+                        Image(systemName: isDetailOpen ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color(.secondarySystemBackground).opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            if isDetailOpen {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let cmd = tool.command, !cmd.isEmpty {
+                        Text("$ \(cmd)")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if tool.name.count > 40 {
+                        Text(tool.name)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let fp = tool.filePath, !fp.isEmpty {
+                        Text(fp)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    if let out = tool.output, !out.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            Text(out)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(8)
+                        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .padding(10)
+                .background(Color(.secondarySystemBackground).opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
         }
     }
 }

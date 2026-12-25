@@ -18,6 +18,7 @@
 		82B228BB7AD39CEA3830CE6C /* ReinStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0620F7F6CBF043BD00DAD981 /* ReinStore.swift */; };
 		A11A5367698452937064EE19 /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4B0DDFA3CF52ED6A8D50237 /* SessionDetailView.swift */; };
 		A722CCA9A05F77258FDF21C9 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FD3EE02EC21CED91EAD388A /* KeychainStore.swift */; };
+		C716D7F88AF546E59D3CE839 /* InteractiveQuestionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF3D6AE1C923DF170269DAC9 /* InteractiveQuestionView.swift */; };
 		D319FB738277BEE3D3C88BA8 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 398B6E8A15A99E3CBC65773D /* QRScannerView.swift */; };
 		EB56EB747D1C7BF4C225F9B5 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56ECE7E62AB65E36D660FCA9 /* SettingsView.swift */; };
 		F21B9E0562C54E60B2BEC3F9 /* ReinModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2556F0795BD2F542517AE0 /* ReinModels.swift */; };
@@ -36,6 +37,7 @@
 		98D1B0CF013AE7537239B244 /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
 		A94E13DA381AF37EE6106B25 /* ReinApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReinApp.swift; sourceTree = "<group>"; };
 		AA2556F0795BD2F542517AE0 /* ReinModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReinModels.swift; sourceTree = "<group>"; };
+		CF3D6AE1C923DF170269DAC9 /* InteractiveQuestionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractiveQuestionView.swift; sourceTree = "<group>"; };
 		DD0290DE7CDB688CA3ECE429 /* Rein.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Rein.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E0BA634C8FC6A2B41690E16A /* ApprovalsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalsView.swift; sourceTree = "<group>"; };
 		F4B0DDFA3CF52ED6A8D50237 /* SessionDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDetailView.swift; sourceTree = "<group>"; };
@@ -55,6 +57,7 @@
 			isa = PBXGroup;
 			children = (
 				E0BA634C8FC6A2B41690E16A /* ApprovalsView.swift */,
+				CF3D6AE1C923DF170269DAC9 /* InteractiveQuestionView.swift */,
 				784CDCC246EFD15FF790EA72 /* MarkdownMessageView.swift */,
 				98D1B0CF013AE7537239B244 /* PairingView.swift */,
 				398B6E8A15A99E3CBC65773D /* QRScannerView.swift */,
@@ -178,6 +181,7 @@
 			files = (
 				634EAB244113FEC6145D297E /* ApprovalsView.swift in Sources */,
 				16472E9A2145E4704D5A2772 /* BonjourDiscovery.swift in Sources */,
+				C716D7F88AF546E59D3CE839 /* InteractiveQuestionView.swift in Sources */,
 				A722CCA9A05F77258FDF21C9 /* KeychainStore.swift in Sources */,
 				3AD6CA81027BC64BC8A81F78 /* LocalNotifier.swift in Sources */,
 				630D650CDCE3E52597EE06A1 /* MarkdownMessageView.swift in Sources */,
