@@ -1,0 +1,45 @@
+name: Rein
+options:
+  bundleIdPrefix: dev.rein
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "16.0"
+
+targets:
+  Rein:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.careychen.rein
+        PRODUCT_NAME: Rein
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: 342D248CM4
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Rein 使用局域网自动发现并直连你同一 Wi-Fi 下的 Mac，提供低延迟 Agent 控制体验。"
+        INFOPLIST_KEY_NSCameraUsageDescription: "Rein 使用相机扫描 Mac 终端中的配对二维码。"
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: Rein
+        NSLocalNetworkUsageDescription: "Rein 使用局域网自动发现并直连你同一 Wi-Fi 下的 Mac，提供低延迟 Agent 控制体验。"
+        NSCameraUsageDescription: "Rein 使用相机扫描 Mac 终端中的配对二维码。"
+        NSBonjourServices:
+          - _rein._tcp
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.careychen.rein
+            CFBundleURLSchemes:
+              - rein

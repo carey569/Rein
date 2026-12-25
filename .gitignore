@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+.env
+.env.local
+
+# Xcode / iOS
+ios/Rein/Rein.xcodeproj/xcuserdata/
+ios/Rein/build/
+ios/Rein/.build/
+*.xcuserstate
+DerivedData/
