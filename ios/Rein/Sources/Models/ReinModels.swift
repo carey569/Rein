@@ -387,13 +387,12 @@ enum TimelineItem: Identifiable, Hashable {
 
             case .messageDelta:
                 guard let delta = event.payload.text, !delta.isEmpty else { continue }
-                let msgKey = event.payload.messageId ?? event.id
-                if case .assistantMessage(let id, let existing, let ts) = items.last, id == msgKey {
-                    items[items.count - 1] = .assistantMessage(id: id, text: existing + delta, timestamp: ts)
-                } else if case .assistantMessage(let id, let existing, let ts) = items.last, event.payload.messageId == nil {
+                if case .assistantMessage(let id, let existing, let ts) = items.last {
                     items[items.count - 1] = .assistantMessage(id: id, text: existing + delta, timestamp: ts)
                 } else {
-                    items.append(.assistantMessage(id: msgKey, text: delta, timestamp: event.timestamp))
+                    // Always use event.id so multiple assistant segments separated by tool calls
+                    // never share a duplicate ForEach ID even if the adapter reused messageId.
+                    items.append(.assistantMessage(id: "msg-\(event.id)", text: delta, timestamp: event.timestamp))
                 }
 
             case .toolStarted:

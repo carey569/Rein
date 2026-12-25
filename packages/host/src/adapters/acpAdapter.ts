@@ -183,6 +183,7 @@ class AcpSessionHandle implements AdapterSessionHandle {
         break;
       }
       case 'agent_thought_chunk': {
+        this.finishActiveMessageIfNeeded();
         const text = extractTextFromContent(update.content ?? update.text);
         if (text) {
           this.emit({ type: 'thought.delta', text });
@@ -190,6 +191,7 @@ class AcpSessionHandle implements AdapterSessionHandle {
         break;
       }
       case 'tool_call': {
+        this.finishActiveMessageIfNeeded();
         const toolCallId = String(update.toolCallId ?? randomUUID());
         const toolName = String(update.title ?? update.name ?? 'Tool Call');
         const toolKind = typeof update.kind === 'string' ? update.kind : undefined;
@@ -321,6 +323,13 @@ class AcpSessionHandle implements AdapterSessionHandle {
         approvalId,
         status: 'cancelled',
       });
+    }
+  }
+
+  private finishActiveMessageIfNeeded(): void {
+    if (this.activeMessageId) {
+      this.emit({ type: 'message.completed', messageId: this.activeMessageId });
+      this.activeMessageId = null;
     }
   }
 

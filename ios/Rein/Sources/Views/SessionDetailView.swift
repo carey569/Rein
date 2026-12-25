@@ -8,6 +8,7 @@ struct SessionDetailView: View {
     @State private var inputText = ""
     @State private var isSending = false
     @State private var busyApprovalId: String?
+    @State private var didInitialScroll = false
     @FocusState private var isComposerFocused: Bool
 
     private var session: SessionSummary? {
@@ -76,6 +77,7 @@ struct SessionDetailView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollEdgeEffectStyle(.soft, for: .all)
+            .defaultScrollAnchor(.bottom)
             .background(Color(.systemBackground))
             .contentShape(Rectangle())
             .onTapGesture {
@@ -83,8 +85,23 @@ struct SessionDetailView: View {
                     isComposerFocused = false
                 }
             }
+            .onAppear {
+                if !timelineItems.isEmpty {
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                }
+            }
+            .task {
+                await store.openSession(sessionId)
+                try? await Task.sleep(for: .milliseconds(60))
+                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                didInitialScroll = true
+            }
             .onChange(of: lastEventSeq) { _, _ in
-                withAnimation(.easeOut(duration: 0.18)) {
+                if didInitialScroll {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    }
+                } else {
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
@@ -155,9 +172,6 @@ struct SessionDetailView: View {
                 }
                 .frame(maxWidth: 220)
             }
-        }
-        .task {
-            await store.openSession(sessionId)
         }
         .onDisappear {
             isComposerFocused = false

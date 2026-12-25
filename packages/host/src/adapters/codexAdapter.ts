@@ -163,6 +163,10 @@ class CodexSessionHandle implements AdapterSessionHandle {
       case 'item/started': {
         const item = (obj.item ?? {}) as Record<string, unknown>;
         if (item.type === 'commandExecution' || item.type === 'fileChange') {
+          if (this.activeMessageId) {
+            this.emit({ type: 'message.completed', messageId: this.activeMessageId });
+            this.activeMessageId = null;
+          }
           this.emit({
             type: 'tool.started',
             toolCallId: String(item.id ?? randomUUID()),
