@@ -132,6 +132,7 @@ struct SessionSummary: Codable, Identifiable, Hashable {
     let workspaceId: String
     let workspaceName: String
     let workspacePath: String
+    var externalSessionId: String?
     var status: SessionStatus
     var lastMessagePreview: String?
     var lastSeq: Int
@@ -369,120 +370,122 @@ enum TimelineItem: Identifiable, Hashable {
 
     static func project(from events: [SessionEvent]) -> [TimelineItem] {
         var items: [TimelineItem] = []
-
         for event in events {
-            switch event.type {
-            case .messageUser:
-                if let text = event.payload.text {
-                    items.append(.userMessage(id: event.id, text: text, timestamp: event.timestamp))
-                }
+            apply(event, to: &items)
+        }
+        return items
+    }
 
-            case .thoughtDelta:
-                guard let delta = event.payload.text, !delta.isEmpty else { continue }
-                if case .thought(let id, let existing) = items.last {
-                    items[items.count - 1] = .thought(id: id, text: existing + delta)
+    static func apply(_ event: SessionEvent, to items: inout [TimelineItem]) {
+        switch event.type {
+        case .messageUser:
+            if let text = event.payload.text {
+                items.append(.userMessage(id: event.id, text: text, timestamp: event.timestamp))
+            }
+
+        case .thoughtDelta:
+            guard let delta = event.payload.text, !delta.isEmpty else { return }
+            if case .thought(let id, let existing) = items.last {
+                items[items.count - 1] = .thought(id: id, text: existing + delta)
+            } else {
+                items.append(.thought(id: event.id, text: delta))
+            }
+
+        case .messageDelta:
+            guard let delta = event.payload.text, !delta.isEmpty else { return }
+            if case .assistantMessage(let id, let existing, let ts) = items.last {
+                items[items.count - 1] = .assistantMessage(id: id, text: existing + delta, timestamp: ts)
+            } else {
+                // Always use event.id so multiple assistant segments separated by tool calls
+                // never share a duplicate ForEach ID even if the adapter reused messageId.
+                items.append(.assistantMessage(id: "msg-\(event.id)", text: delta, timestamp: event.timestamp))
+            }
+
+        case .toolStarted:
+            let callId = event.payload.toolCallId ?? event.id
+            let entry = ToolCallEntry(
+                id: callId,
+                name: event.payload.toolName ?? "Tool",
+                command: event.payload.command,
+                filePath: event.payload.filePath,
+                output: event.payload.output,
+                status: "running"
+            )
+            if case .toolGroup(let groupId, var tools) = items.last {
+                if let existingIdx = tools.firstIndex(where: { $0.id == callId }) {
+                    tools[existingIdx] = entry
                 } else {
-                    items.append(.thought(id: event.id, text: delta))
+                    tools.append(entry)
                 }
+                items[items.count - 1] = .toolGroup(id: groupId, tools: tools)
+            } else {
+                items.append(.toolGroup(id: callId, tools: [entry]))
+            }
 
-            case .messageDelta:
-                guard let delta = event.payload.text, !delta.isEmpty else { continue }
-                if case .assistantMessage(let id, let existing, let ts) = items.last {
-                    items[items.count - 1] = .assistantMessage(id: id, text: existing + delta, timestamp: ts)
-                } else {
-                    // Always use event.id so multiple assistant segments separated by tool calls
-                    // never share a duplicate ForEach ID even if the adapter reused messageId.
-                    items.append(.assistantMessage(id: "msg-\(event.id)", text: delta, timestamp: event.timestamp))
+        case .toolUpdate, .toolCompleted:
+            let callId = event.payload.toolCallId ?? event.id
+            let newStatus = event.type == .toolCompleted ? (event.payload.toolStatus ?? "completed") : (event.payload.toolStatus ?? "running")
+            var updatedExisting = false
+            for idx in items.indices.reversed() {
+                if case .toolGroup(let groupId, var tools) = items[idx],
+                   let tIdx = tools.firstIndex(where: { $0.id == callId }) {
+                    let prev = tools[tIdx]
+                    let mergedOut: String?
+                    if let out = event.payload.output, !out.isEmpty {
+                        mergedOut = (prev.output ?? "").isEmpty ? out : "\(prev.output!)\n\(out)"
+                    } else {
+                        mergedOut = prev.output
+                    }
+                    tools[tIdx] = ToolCallEntry(
+                        id: callId,
+                        name: event.payload.toolName ?? prev.name,
+                        command: event.payload.command ?? prev.command,
+                        filePath: event.payload.filePath ?? prev.filePath,
+                        output: mergedOut,
+                        status: newStatus
+                    )
+                    items[idx] = .toolGroup(id: groupId, tools: tools)
+                    updatedExisting = true
+                    break
                 }
-
-            case .toolStarted:
-                let callId = event.payload.toolCallId ?? event.id
+            }
+            if !updatedExisting {
                 let entry = ToolCallEntry(
                     id: callId,
                     name: event.payload.toolName ?? "Tool",
                     command: event.payload.command,
                     filePath: event.payload.filePath,
                     output: event.payload.output,
-                    status: "running"
+                    status: newStatus
                 )
                 if case .toolGroup(let groupId, var tools) = items.last {
-                    if let existingIdx = tools.firstIndex(where: { $0.id == callId }) {
-                        tools[existingIdx] = entry
-                    } else {
-                        tools.append(entry)
-                    }
+                    tools.append(entry)
                     items[items.count - 1] = .toolGroup(id: groupId, tools: tools)
                 } else {
                     items.append(.toolGroup(id: callId, tools: [entry]))
                 }
-
-            case .toolUpdate, .toolCompleted:
-                let callId = event.payload.toolCallId ?? event.id
-                let newStatus = event.type == .toolCompleted ? (event.payload.toolStatus ?? "completed") : (event.payload.toolStatus ?? "running")
-                var updatedExisting = false
-                for idx in items.indices.reversed() {
-                    if case .toolGroup(let groupId, var tools) = items[idx],
-                       let tIdx = tools.firstIndex(where: { $0.id == callId }) {
-                        let prev = tools[tIdx]
-                        let mergedOut: String?
-                        if let out = event.payload.output, !out.isEmpty {
-                            mergedOut = (prev.output ?? "").isEmpty ? out : "\(prev.output!)\n\(out)"
-                        } else {
-                            mergedOut = prev.output
-                        }
-                        tools[tIdx] = ToolCallEntry(
-                            id: callId,
-                            name: event.payload.toolName ?? prev.name,
-                            command: event.payload.command ?? prev.command,
-                            filePath: event.payload.filePath ?? prev.filePath,
-                            output: mergedOut,
-                            status: newStatus
-                        )
-                        items[idx] = .toolGroup(id: groupId, tools: tools)
-                        updatedExisting = true
-                        break
-                    }
-                }
-                if !updatedExisting {
-                    let entry = ToolCallEntry(
-                        id: callId,
-                        name: event.payload.toolName ?? "Tool",
-                        command: event.payload.command,
-                        filePath: event.payload.filePath,
-                        output: event.payload.output,
-                        status: newStatus
-                    )
-                    if case .toolGroup(let groupId, var tools) = items.last {
-                        tools.append(entry)
-                        items[items.count - 1] = .toolGroup(id: groupId, tools: tools)
-                    } else {
-                        items.append(.toolGroup(id: callId, tools: [entry]))
-                    }
-                }
-
-            case .approvalRequested:
-                if let approval = event.payload.approval {
-                    items.append(.approvalRecord(id: approval.id, title: approval.title, status: .pending, command: approval.command))
-                }
-
-            case .approvalResolved:
-                let aid = event.payload.approvalId ?? event.payload.approval?.id ?? event.id
-                let status = event.payload.decisionStatus ?? event.payload.approval?.status ?? .approved
-                if let idx = items.lastIndex(where: { $0.id == aid }),
-                   case .approvalRecord(_, let title, _, let cmd) = items[idx] {
-                    items[idx] = .approvalRecord(id: aid, title: title, status: status, command: cmd)
-                }
-
-            case .turnFailed, .error:
-                if let err = event.payload.error {
-                    items.append(.errorBanner(id: event.id, message: err))
-                }
-
-            default:
-                break
             }
-        }
 
-        return items
+        case .approvalRequested:
+            if let approval = event.payload.approval {
+                items.append(.approvalRecord(id: approval.id, title: approval.title, status: .pending, command: approval.command))
+            }
+
+        case .approvalResolved:
+            let aid = event.payload.approvalId ?? event.payload.approval?.id ?? event.id
+            let status = event.payload.decisionStatus ?? event.payload.approval?.status ?? .approved
+            if let idx = items.lastIndex(where: { $0.id == aid }),
+               case .approvalRecord(_, let title, _, let cmd) = items[idx] {
+                items[idx] = .approvalRecord(id: aid, title: title, status: status, command: cmd)
+            }
+
+        case .turnFailed, .error:
+            if let err = event.payload.error {
+                items.append(.errorBanner(id: event.id, message: err))
+            }
+
+        default:
+            break
+        }
     }
 }

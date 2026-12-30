@@ -187,6 +187,7 @@ export class SessionOrchestrator {
     const closers = Array.from(this.handles.values()).map((h) => h.close().catch(() => {}));
     this.handles.clear();
     await Promise.all(closers);
+    await this.sessionStore.flush();
   }
 
   private async ensureHandle(session: SessionSummary): Promise<AdapterSessionHandle> {
@@ -198,17 +199,29 @@ export class SessionOrchestrator {
       throw new Error(`Adapter ${session.agentId} is not registered`);
     }
 
+    const hadPriorHistory = session.lastSeq > 0;
     const handle = await adapter.createSession({
       sessionId: session.id,
       workspacePath: session.workspacePath,
       workspaceName: session.workspaceName,
+      resumeExternalSessionId: session.externalSessionId,
     });
+
+    session.externalSessionId = handle.externalSessionId;
+    await this.sessionStore.saveSession(session);
 
     handle.onEvent((evt) => {
       this.enqueue(session.id, () => this.handleAdapterEvent(session.id, evt));
     });
 
     this.handles.set(session.id, handle);
+
+    if (hadPriorHistory && !handle.resumed) {
+      await this.recordEvent(session.id, 'thought.delta', {
+        text: '[系统提示] Rein Host 已重启且未能恢复原 Agent 进程上下文，后续消息将在新的会话上下文中继续。\n',
+      });
+    }
+
     return handle;
   }
 
@@ -314,6 +327,7 @@ export class SessionOrchestrator {
           }
         }
         session.pendingApprovalCount = this.countPendingApprovals(sessionId);
+        this.pruneResolvedApprovals();
         await this.recordEvent(sessionId, 'approval.resolved', {
           approvalId: evt.approvalId,
           optionId: evt.optionId,
@@ -404,13 +418,25 @@ export class SessionOrchestrator {
     session.lastSeq = seq;
     session.updatedAt = now;
     await this.sessionStore.appendEvent(event);
-    await this.sessionStore.saveSession(session);
+    const isHighFrequencyDelta =
+      type === 'message.delta' || type === 'thought.delta' || type === 'tool.update';
+    await this.sessionStore.saveSession(session, { debounced: isHighFrequencyDelta });
 
     for (const l of this.listeners) {
       l.onEvent?.(event);
       l.onSessionUpdated?.(session);
     }
     return event;
+  }
+
+  private pruneResolvedApprovals(maxResolved = 200): void {
+    const resolved = Array.from(this.approvals.values())
+      .filter((a) => a.status !== 'pending')
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    if (resolved.length <= maxResolved) return;
+    for (const old of resolved.slice(maxResolved)) {
+      this.approvals.delete(old.id);
+    }
   }
 
   private notifySessionUpdated(session: SessionSummary): void {

@@ -4,9 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import WebSocket from 'ws';
-import type { ApprovalRequest, SessionEvent, WsServerMessage } from '@rein/protocol';
+import type { ApprovalRequest, SessionEvent, SessionSummary, WsServerMessage } from '@rein/protocol';
 import { ACPAdapter } from './adapters/acpAdapter.js';
+import { CodexAdapter } from './adapters/codexAdapter.js';
+import { ConfigStore } from './config/configStore.js';
+import { PairingManager } from './config/pairing.js';
 import { startReinHost } from './index.js';
+import { SessionStore } from './store/sessionStore.js';
 
 async function waitFor<T>(
   check: () => T | undefined,
@@ -263,5 +267,339 @@ rl.on('line', async (line) => {
     await handle.close();
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ACPAdapter resumes session via session/load when agentCapabilities.loadSession is true', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rein-acp-resume-'));
+  const fakeAcpScript = path.join(tmpDir, 'fake-acp-resume.mjs');
+
+  await fs.writeFile(
+    fakeAcpScript,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === 'session/load') {
+    if (msg.params?.sessionId === 'acp_existing') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    } else {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: 'Session expired' } });
+    }
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_fresh' } });
+  }
+});
+`,
+    'utf8',
+  );
+
+  try {
+    const adapter = new ACPAdapter({
+      id: 'test-acp-resume',
+      displayName: 'Test ACP Resume',
+      protocol: 'acp',
+      command: process.execPath,
+      args: [fakeAcpScript],
+    });
+
+    const resumedHandle = await adapter.createSession({
+      sessionId: 'local-r1',
+      workspacePath: tmpDir,
+      workspaceName: 'tmp',
+      resumeExternalSessionId: 'acp_existing',
+    });
+    assert.equal(resumedHandle.resumed, true);
+    assert.equal(resumedHandle.externalSessionId, 'acp_existing');
+    await resumedHandle.close();
+
+    const fallbackHandle = await adapter.createSession({
+      sessionId: 'local-r2',
+      workspacePath: tmpDir,
+      workspaceName: 'tmp',
+      resumeExternalSessionId: 'acp_missing',
+    });
+    assert.equal(fallbackHandle.resumed, false);
+    assert.equal(fallbackHandle.externalSessionId, 'acp_fresh');
+    await fallbackHandle.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CodexAdapter JSON-RPC 2.0 streaming, approval interception, and thread/resume', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rein-codex-test-'));
+  const fakeCodexScript = path.join(tmpDir, 'fake-codex.mjs');
+
+  await fs.writeFile(
+    fakeCodexScript,
+    `
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let approvalResolver = null;
+
+rl.on('line', async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id && !msg.method && approvalResolver) {
+    approvalResolver(msg.result);
+    approvalResolver = null;
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'fake-codex' } } });
+  } else if (msg.method === 'thread/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_new_1' } } });
+  } else if (msg.method === 'thread/resume') {
+    if (msg.params?.threadId === 'thr_saved_1') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_saved_1' } } });
+    } else {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: 'Thread not found' } });
+    }
+  } else if (msg.method === 'turn/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_1' } } });
+    send({ jsonrpc: '2.0', method: 'item/reasoning/summaryTextDelta', params: { delta: 'checking tests' } });
+    send({
+      jsonrpc: '2.0',
+      method: 'item/started',
+      params: { item: { id: 'cmd_1', type: 'commandExecution', command: 'pnpm test' } }
+    });
+    const approvalPromise = new Promise((r) => { approvalResolver = r; });
+    send({
+      jsonrpc: '2.0',
+      id: 77,
+      method: 'item/commandExecution/requestApproval',
+      params: { approvalId: 'apr_1', command: 'pnpm test', reason: 'Run unit tests' }
+    });
+    const decision = await approvalPromise;
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: { item: { id: 'cmd_1', type: 'commandExecution', status: 'completed', aggregatedOutput: 'ok' } }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: { delta: 'Codex decision: ' + decision.decision }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { turn: { id: 'turn_1', status: 'completed' } }
+    });
+  }
+});
+`,
+    'utf8',
+  );
+
+  try {
+    const adapter = new CodexAdapter({
+      id: 'codex-test',
+      displayName: 'Codex Test',
+      protocol: 'codex-app-server',
+      command: process.execPath,
+      args: [fakeCodexScript],
+    });
+
+    const handle = await adapter.createSession({
+      sessionId: 'local-c1',
+      workspacePath: tmpDir,
+      workspaceName: 'tmp',
+    });
+    assert.equal(handle.resumed, false);
+    assert.equal(handle.externalSessionId, 'thr_new_1');
+
+    const events: string[] = [];
+    let outputText = '';
+    let approvalId: string | undefined;
+    let turnCompleted = false;
+
+    handle.onEvent((evt) => {
+      events.push(evt.type);
+      if (evt.type === 'approval.requested') approvalId = evt.approval.approvalId;
+      if (evt.type === 'message.delta') outputText += evt.text;
+      if (evt.type === 'turn.completed') turnCompleted = true;
+    });
+
+    await handle.sendPrompt('run tests');
+    const aid = await waitFor(() => approvalId, 5000, 'codex approval');
+    await handle.respondApproval(aid, 'accept');
+    await waitFor(() => (turnCompleted ? true : undefined), 5000, 'codex turn.completed');
+
+    assert.equal(outputText, 'Codex decision: accept');
+    assert.ok(events.includes('thought.delta'));
+    assert.ok(events.includes('tool.started'));
+    assert.ok(events.includes('tool.completed'));
+    assert.ok(events.includes('approval.resolved'));
+    await handle.close();
+
+    // Verify thread/resume succeeds and falls back cleanly on unknown thread
+    const resumed = await adapter.createSession({
+      sessionId: 'local-c2',
+      workspacePath: tmpDir,
+      workspaceName: 'tmp',
+      resumeExternalSessionId: 'thr_saved_1',
+    });
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.externalSessionId, 'thr_saved_1');
+    await resumed.close();
+
+    const fallback = await adapter.createSession({
+      sessionId: 'local-c3',
+      workspacePath: tmpDir,
+      workspaceName: 'tmp',
+      resumeExternalSessionId: 'thr_nonexistent',
+    });
+    assert.equal(fallback.resumed, false);
+    assert.equal(fallback.externalSessionId, 'thr_new_1');
+    await fallback.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionStore handles concurrent debounced/immediate saves safely without ENOENT', async () => {
+  const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'rein-store-test-'));
+  try {
+    const store = new SessionStore(tmpHome, { indexDebounceMs: 20 });
+    await store.init();
+
+    const makeSession = (i: number): SessionSummary => ({
+      id: `sess-${i}`,
+      title: `Session ${i}`,
+      agentId: 'mock',
+      agentName: 'Mock',
+      workspaceId: 'ws-1',
+      workspaceName: 'demo',
+      workspacePath: tmpHome,
+      externalSessionId: `ext-${i}`,
+      status: i % 2 === 0 ? 'running' : 'idle',
+      lastSeq: i,
+      pendingApprovalCount: i % 2 === 0 ? 1 : 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date(Date.now() + i).toISOString(),
+    });
+
+    await Promise.all(
+      Array.from({ length: 25 }, (_, i) =>
+        store.saveSession(makeSession(i), { debounced: i % 3 !== 0 }),
+      ),
+    );
+    await store.flush();
+
+    // Reload into a fresh store and verify running sessions reset to idle while externalSessionId persists
+    const reloaded = new SessionStore(tmpHome);
+    await reloaded.init();
+    assert.equal(reloaded.listSessions().length, 25);
+    const s0 = reloaded.getSession('sess-0');
+    assert.equal(s0?.externalSessionId, 'ext-0');
+    assert.equal(s0?.status, 'idle');
+    assert.equal(s0?.pendingApprovalCount, 0);
+  } finally {
+    await fs.rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('PairingManager enforces single-use codes and brute-force lockout', async () => {
+  const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'rein-pair-test-'));
+  try {
+    const cfg = new ConfigStore(tmpHome);
+    await cfg.load();
+    const pairing = new PairingManager(cfg);
+
+    const { code } = pairing.createPairingCode(60_000);
+    const res = await pairing.exchangeCode(code, 'My iPhone', 'ios');
+    assert.ok(res.token.startsWith('rein_'));
+
+    // Single-use: second exchange with same code must fail
+    await assert.rejects(
+      () => pairing.exchangeCode(code, 'Another iPhone', 'ios'),
+      /Invalid or expired/,
+    );
+
+    // 4 more failures trigger lockout (5 total)
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(() => pairing.exchangeCode('000000', 'Bad', 'ios'), /Invalid or expired/);
+    }
+    const fresh = pairing.createPairingCode(60_000);
+    await assert.rejects(
+      () => pairing.exchangeCode(fresh.code, 'Legit', 'ios'),
+      /Too many failed pairing attempts/,
+    );
+  } finally {
+    await fs.rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('ReinGateway enforces body size limit, idempotent WS auth, WS auth timeout, and strict CORS', async () => {
+  const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'rein-gw-test-'));
+  const runtime = await startReinHost({
+    homeDir: tmpHome,
+    port: 0,
+    host: '127.0.0.1',
+    enableBonjour: false,
+    enableQuickTunnel: false,
+    maxBodyBytes: 256,
+    wsAuthTimeoutMs: 150,
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${runtime.port}`;
+
+    // 1. Strict CORS: remote origin does not receive ACAO; localhost origin does
+    const remoteCors = await fetch(`${baseUrl}/health`, {
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    assert.equal(remoteCors.headers.get('access-control-allow-origin'), null);
+
+    const localCors = await fetch(`${baseUrl}/health`, {
+      headers: { Origin: 'http://localhost:3000' },
+    });
+    assert.equal(localCors.headers.get('access-control-allow-origin'), 'http://localhost:3000');
+
+    // 2. Oversized body returns 413
+    const hugeRes = await fetch(`${baseUrl}/api/v1/pair/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: '123456', deviceName: 'x'.repeat(500), platform: 'ios' }),
+    });
+    assert.equal(hugeRes.status, 413);
+
+    // 3. Idempotent WS auth: authenticating via query + auth frame only sends 1 snapshot
+    const pairCode = runtime.pairing.createPairingCode();
+    const paired = await runtime.pairing.exchangeCode(pairCode.code, 'WS Tester', 'ios');
+
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${runtime.port}/ws?token=${encodeURIComponent(paired.token)}`,
+    );
+    const frames: WsServerMessage[] = [];
+    ws.on('message', (d) => frames.push(JSON.parse(d.toString('utf8')) as WsServerMessage));
+    await waitFor(() => frames.find((f) => f.type === 'snapshot'), 3000, 'initial snapshot');
+
+    ws.send(JSON.stringify({ type: 'auth', token: paired.token }));
+    ws.send(JSON.stringify({ type: 'ping' }));
+    await waitFor(() => frames.find((f) => f.type === 'pong'), 3000, 'pong');
+
+    const snapshots = frames.filter((f) => f.type === 'snapshot');
+    assert.equal(snapshots.length, 1);
+    ws.close();
+
+    // 4. Unauthenticated WS connection closes with 4001 after wsAuthTimeoutMs
+    const unauthWs = new WebSocket(`ws://127.0.0.1:${runtime.port}/ws`);
+    let closeCode: number | undefined;
+    unauthWs.on('close', (code) => {
+      closeCode = code;
+    });
+    const code = await waitFor(() => closeCode, 2000, 'unauth ws close');
+    assert.equal(code, 4001);
+  } finally {
+    await runtime.stop();
+    await fs.rm(tmpHome, { recursive: true, force: true });
   }
 });

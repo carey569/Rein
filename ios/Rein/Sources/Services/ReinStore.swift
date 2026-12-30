@@ -35,6 +35,7 @@ final class ReinStore {
     var sessions: [SessionSummary] = []
     var approvals: [ApprovalRequest] = []
     var eventsBySession: [String: [SessionEvent]] = [:]
+    var timelineBySession: [String: [TimelineItem]] = [:]
     var lastError: String?
 
     var deepLinkSessionId: String?
@@ -186,6 +187,7 @@ final class ReinStore {
         sessions = []
         approvals = []
         eventsBySession = [:]
+        timelineBySession = [:]
     }
 
     // MARK: - Smart Connection (LAN -> Cloudflare Tunnel Failover)
@@ -464,6 +466,7 @@ final class ReinStore {
         let _: EmptyResponse? = try? await request("DELETE", "/api/v1/sessions/\(sessionId)")
         sessions.removeAll { $0.id == sessionId }
         eventsBySession.removeValue(forKey: sessionId)
+        timelineBySession.removeValue(forKey: sessionId)
         approvals.removeAll { $0.sessionId == sessionId }
     }
 
@@ -542,9 +545,18 @@ final class ReinStore {
         if list.contains(where: { $0.seq == event.seq }) {
             return
         }
+        let isSequential = list.last.map { event.seq > $0.seq } ?? true
         list.append(event)
-        list.sort { $0.seq < $1.seq }
-        eventsBySession[event.sessionId] = list
+        if isSequential {
+            eventsBySession[event.sessionId] = list
+            var timeline = timelineBySession[event.sessionId] ?? []
+            TimelineItem.apply(event, to: &timeline)
+            timelineBySession[event.sessionId] = timeline
+        } else {
+            list.sort { $0.seq < $1.seq }
+            eventsBySession[event.sessionId] = list
+            timelineBySession[event.sessionId] = TimelineItem.project(from: list)
+        }
     }
 
     private func normalizeBaseUrl(_ raw: String?) -> String? {

@@ -18,7 +18,7 @@ Rein/
 │   ├── protocol/      # 共享 Zod Schema 与通信协议定义
 │   └── host/          # Mac 端 Rein Host 服务与 `rein` CLI (Node.js / TypeScript)
 ├── ios/
-│   └── Rein/          # 原生 SwiftUI iOS App (iOS 17+, XcodeGen)
+│   └── Rein/          # 原生 SwiftUI iOS App (iOS 26+ Liquid Glass, XcodeGen)
 └── docs/
     └── ARCHITECTURE.md
 ```

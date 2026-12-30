@@ -119,6 +119,7 @@ export const SessionSummarySchema = z.object({
   workspaceId: z.string(),
   workspaceName: z.string(),
   workspacePath: z.string(),
+  externalSessionId: z.string().optional(),
   status: SessionStatusSchema,
   lastMessagePreview: z.string().optional(),
   lastSeq: z.number().int().nonnegative(),

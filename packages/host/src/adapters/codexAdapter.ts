@@ -19,6 +19,7 @@ interface PendingCodexApproval {
 
 class CodexSessionHandle implements AdapterSessionHandle {
   public readonly externalSessionId: string;
+  public readonly resumed: boolean;
   private listeners = new Set<(event: NormalizedAgentEvent) => void>();
   private pendingApprovals = new Map<string, PendingCodexApproval>();
   private activeTurnId: string | null = null;
@@ -28,8 +29,10 @@ class CodexSessionHandle implements AdapterSessionHandle {
   constructor(
     private readonly rpc: JsonRpcStdioClient,
     threadId: string,
+    resumed = false,
   ) {
     this.externalSessionId = threadId;
+    this.resumed = resumed;
 
     this.rpc.onNotification((method, params) => {
       this.handleNotification(method, params);
@@ -314,6 +317,28 @@ export class CodexAdapter implements AgentAdapter {
       );
       rpc.sendNotification('initialized', {});
 
+      if (input.resumeExternalSessionId) {
+        try {
+          const resumeRes = (await rpc.sendRequest(
+            'thread/resume',
+            {
+              threadId: input.resumeExternalSessionId,
+              cwd: input.workspacePath,
+              approvalPolicy: 'on-request',
+            },
+            30_000,
+          )) as { thread?: { id?: string }; threadId?: string } | undefined;
+          const resumedThreadId =
+            resumeRes?.thread?.id ?? resumeRes?.threadId ?? input.resumeExternalSessionId;
+          return new CodexSessionHandle(rpc, resumedThreadId, true);
+        } catch (resumeErr) {
+          console.warn(
+            `[rein:codex:${this.id}] thread/resume failed for ${input.resumeExternalSessionId}, starting fresh thread:`,
+            resumeErr instanceof Error ? resumeErr.message : resumeErr,
+          );
+        }
+      }
+
       const threadRes = (await rpc.sendRequest(
         'thread/start',
         {
@@ -328,7 +353,7 @@ export class CodexAdapter implements AgentAdapter {
         throw new Error('Codex thread/start did not return threadId');
       }
 
-      return new CodexSessionHandle(rpc, threadId);
+      return new CodexSessionHandle(rpc, threadId, false);
     } catch (err) {
       rpc.close();
       throw err;

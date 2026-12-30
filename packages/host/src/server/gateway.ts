@@ -17,10 +17,25 @@ import { getLanIpv4Address } from '../network/bonjour.js';
 import type { SessionOrchestrator } from '../orchestrator/sessionOrchestrator.js';
 
 export const HOST_VERSION = '0.1.0';
+const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const DEFAULT_WS_AUTH_TIMEOUT_MS = 10_000;
+const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 30_000;
+const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 interface WsClientState {
   ws: WebSocket;
   authenticated: boolean;
+  isAlive: boolean;
+  authTimer?: NodeJS.Timeout;
   deviceId?: string;
   subscribedSessions: Set<string>;
 }
@@ -32,6 +47,9 @@ export interface GatewayOptions {
   pairing: PairingManager;
   adapters: AdapterRegistry;
   orchestrator: SessionOrchestrator;
+  maxBodyBytes?: number;
+  wsAuthTimeoutMs?: number;
+  wsHeartbeatIntervalMs?: number;
 }
 
 export class ReinGateway {
@@ -40,11 +58,18 @@ export class ReinGateway {
   private clients = new Set<WsClientState>();
   private port: number;
   private host: string;
+  private maxBodyBytes: number;
+  private wsAuthTimeoutMs: number;
+  private wsHeartbeatIntervalMs: number;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private unsubOrchestrator: (() => void) | null = null;
 
   constructor(private readonly opts: GatewayOptions) {
     this.port = opts.port;
     this.host = opts.host ?? '0.0.0.0';
+    this.maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    this.wsAuthTimeoutMs = opts.wsAuthTimeoutMs ?? DEFAULT_WS_AUTH_TIMEOUT_MS;
+    this.wsHeartbeatIntervalMs = opts.wsHeartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_INTERVAL_MS;
 
     this.server = http.createServer((req, res) => {
       void this.handleHttp(req, res);
@@ -94,6 +119,7 @@ export class ReinGateway {
     const addr = this.server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : this.port;
     this.port = actualPort;
+    this.startHeartbeat();
     const lanIp = getLanIpv4Address();
     return {
       port: actualPort,
@@ -102,9 +128,14 @@ export class ReinGateway {
   }
 
   async stop(): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     this.unsubOrchestrator?.();
     this.unsubOrchestrator = null;
     for (const client of this.clients) {
+      if (client.authTimer) clearTimeout(client.authTimer);
       client.ws.close();
     }
     this.clients.clear();
@@ -121,7 +152,7 @@ export class ReinGateway {
   // -------------------------------------------------------------------------
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    this.setCorsHeaders(res);
+    this.setCorsHeaders(req, res);
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -273,6 +304,9 @@ export class ReinGateway {
 
       return this.sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
+      if (err instanceof HttpError) {
+        return this.sendJson(res, err.status, { error: err.message });
+      }
       const message = err instanceof Error ? err.message : String(err);
       const status =
         message.includes('Invalid') || message.includes('Unknown') || err?.constructor?.name === 'ZodError'
@@ -290,9 +324,18 @@ export class ReinGateway {
     const state: WsClientState = {
       ws,
       authenticated: false,
+      isAlive: true,
       subscribedSessions: new Set(),
     };
     this.clients.add(state);
+
+    const cleanup = () => {
+      if (state.authTimer) {
+        clearTimeout(state.authTimer);
+        state.authTimer = undefined;
+      }
+      this.clients.delete(state);
+    };
 
     // Allow immediate authentication via query param or Authorization header
     const headerToken = this.extractBearerToken(req);
@@ -302,17 +345,26 @@ export class ReinGateway {
       this.authenticateWs(state, initialToken);
     }
 
+    if (!state.authenticated && this.wsAuthTimeoutMs > 0) {
+      state.authTimer = setTimeout(() => {
+        if (!state.authenticated && ws.readyState === ws.OPEN) {
+          this.sendWs(ws, { type: 'auth.error', message: 'Authentication timeout' });
+          ws.close(4001, 'Authentication timeout');
+        }
+      }, this.wsAuthTimeoutMs);
+    }
+
+    ws.on('pong', () => {
+      state.isAlive = true;
+    });
+
     ws.on('message', (raw) => {
+      state.isAlive = true;
       void this.handleWsMessage(state, raw.toString('utf8'));
     });
 
-    ws.on('close', () => {
-      this.clients.delete(state);
-    });
-
-    ws.on('error', () => {
-      this.clients.delete(state);
-    });
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
   }
 
   private async handleWsMessage(state: WsClientState, raw: string): Promise<void> {
@@ -374,8 +426,14 @@ export class ReinGateway {
       this.sendWs(state.ws, { type: 'auth.error', message: 'Invalid device token' });
       return;
     }
+    const wasAuthenticated = state.authenticated;
     state.authenticated = true;
+    state.isAlive = true;
     state.deviceId = device.deviceId;
+    if (state.authTimer) {
+      clearTimeout(state.authTimer);
+      state.authTimer = undefined;
+    }
     const cfg = this.opts.configStore.get();
     this.sendWs(state.ws, {
       type: 'auth.ok',
@@ -383,11 +441,32 @@ export class ReinGateway {
       hostName: cfg.hostName,
       deviceId: device.deviceId,
     });
-    this.sendWs(state.ws, {
-      type: 'snapshot',
-      sessions: this.opts.orchestrator.listSessions(),
-      approvals: this.opts.orchestrator.listApprovals('pending'),
-    });
+    if (!wasAuthenticated) {
+      this.sendWs(state.ws, {
+        type: 'snapshot',
+        sessions: this.opts.orchestrator.listSessions(),
+        approvals: this.opts.orchestrator.listApprovals('pending'),
+      });
+    }
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer || this.wsHeartbeatIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of this.clients) {
+        if (!client.isAlive) {
+          if (client.authTimer) clearTimeout(client.authTimer);
+          this.clients.delete(client);
+          client.ws.terminate();
+          continue;
+        }
+        client.isAlive = false;
+        if (client.ws.readyState === client.ws.OPEN) {
+          client.ws.ping();
+        }
+      }
+    }, this.wsHeartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
   }
 
   private broadcast(msg: WsServerMessage): void {
@@ -419,12 +498,22 @@ export class ReinGateway {
 
   private async readJsonBody(req: IncomingMessage): Promise<unknown> {
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
     for await (const chunk of req) {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > this.maxBodyBytes) {
+        throw new HttpError(413, `Request body exceeds limit of ${this.maxBodyBytes} bytes`);
+      }
+      chunks.push(buf);
     }
     const raw = Buffer.concat(chunks).toString('utf8').trim();
     if (!raw) return {};
-    return JSON.parse(raw);
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new HttpError(400, 'Invalid JSON body');
+    }
   }
 
   private sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -432,9 +521,13 @@ export class ReinGateway {
     res.end(JSON.stringify(body));
   }
 
-  private setCorsHeaders(res: ServerResponse): void {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  private setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+    const origin = req.headers.origin;
+    if (origin && LOCAL_ORIGIN_RE.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
   }
 }

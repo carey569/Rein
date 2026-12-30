@@ -20,7 +20,7 @@ struct SessionDetailView: View {
     }
 
     private var timelineItems: [TimelineItem] {
-        TimelineItem.project(from: events)
+        store.timelineBySession[sessionId] ?? []
     }
 
     private var sessionPendingApprovals: [ApprovalRequest] {
@@ -405,6 +405,7 @@ private struct TimelineRowView: View {
                     )
                 } else {
                     MarkdownMessageView(text: text)
+                        .equatable()
                 }
 
                 HStack(spacing: 14) {

@@ -5,8 +5,12 @@ import UIKit
 /// Supports H1–H6, GFM pipe tables, fenced code blocks (with diff highlighting & copy),
 /// nested unordered/ordered/task lists with hanging indents, blockquotes, horizontal rules,
 /// and styled inline code chips.
-struct MarkdownMessageView: View {
+struct MarkdownMessageView: View, Equatable {
     let text: String
+
+    static func == (lhs: MarkdownMessageView, rhs: MarkdownMessageView) -> Bool {
+        lhs.text == rhs.text
+    }
 
     private var blocks: [MarkdownBlock] {
         MarkdownParser.parse(text)

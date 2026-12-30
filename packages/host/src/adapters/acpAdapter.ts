@@ -60,6 +60,7 @@ interface PendingPermission {
 
 class AcpSessionHandle implements AdapterSessionHandle {
   public readonly externalSessionId: string;
+  public readonly resumed: boolean;
   private listeners = new Set<(event: NormalizedAgentEvent) => void>();
   private pendingPermissions = new Map<string, PendingPermission>();
   private activeMessageId: string | null = null;
@@ -68,8 +69,10 @@ class AcpSessionHandle implements AdapterSessionHandle {
   constructor(
     private readonly rpc: JsonRpcStdioClient,
     externalSessionId: string,
+    resumed = false,
   ) {
     this.externalSessionId = externalSessionId;
+    this.resumed = resumed;
 
     this.rpc.onNotification((method, params) => {
       if (method === 'session/update') {
@@ -382,7 +385,7 @@ export class ACPAdapter implements AgentAdapter {
     });
 
     try {
-      await rpc.sendRequest(
+      const initRes = (await rpc.sendRequest(
         'initialize',
         {
           protocolVersion: 1,
@@ -396,7 +399,27 @@ export class ACPAdapter implements AgentAdapter {
           },
         },
         30_000,
-      );
+      )) as { agentCapabilities?: { loadSession?: boolean } } | undefined;
+
+      if (input.resumeExternalSessionId && initRes?.agentCapabilities?.loadSession) {
+        try {
+          await rpc.sendRequest(
+            'session/load',
+            {
+              sessionId: input.resumeExternalSessionId,
+              cwd: input.workspacePath,
+              mcpServers: [],
+            },
+            30_000,
+          );
+          return new AcpSessionHandle(rpc, input.resumeExternalSessionId, true);
+        } catch (resumeErr) {
+          console.warn(
+            `[rein:acp:${this.id}] session/load failed for ${input.resumeExternalSessionId}, starting fresh session:`,
+            resumeErr instanceof Error ? resumeErr.message : resumeErr,
+          );
+        }
+      }
 
       const sessionRes = (await rpc.sendRequest(
         'session/new',
@@ -411,7 +434,7 @@ export class ACPAdapter implements AgentAdapter {
         throw new Error('ACP session/new did not return sessionId');
       }
 
-      return new AcpSessionHandle(rpc, sessionRes.sessionId);
+      return new AcpSessionHandle(rpc, sessionRes.sessionId, false);
     } catch (err) {
       rpc.close();
       throw err;

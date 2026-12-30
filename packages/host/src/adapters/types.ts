@@ -9,6 +9,7 @@ export interface CreateAdapterSessionInput {
   sessionId: string;
   workspacePath: string;
   workspaceName: string;
+  resumeExternalSessionId?: string;
 }
 
 export interface IncomingApprovalPayload {
@@ -65,6 +66,7 @@ export type NormalizedAgentEvent =
 
 export interface AdapterSessionHandle {
   readonly externalSessionId: string;
+  readonly resumed?: boolean;
   sendPrompt(text: string): Promise<void>;
   cancel(): Promise<void>;
   respondApproval(approvalId: string, optionId: string): Promise<void>;

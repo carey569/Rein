@@ -14,6 +14,8 @@ export interface StartHostOptions {
   host?: string;
   enableBonjour?: boolean;
   enableQuickTunnel?: boolean;
+  maxBodyBytes?: number;
+  wsAuthTimeoutMs?: number;
 }
 
 export interface ReinHostRuntime {
@@ -47,6 +49,8 @@ export async function startReinHost(opts: StartHostOptions = {}): Promise<ReinHo
     pairing,
     adapters,
     orchestrator,
+    maxBodyBytes: opts.maxBodyBytes,
+    wsAuthTimeoutMs: opts.wsAuthTimeoutMs,
   });
 
   const { port, lanUrl } = await gateway.start();
